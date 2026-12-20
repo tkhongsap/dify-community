@@ -1,11 +1,13 @@
 import datetime
 import time
 from collections.abc import Generator
-from typing import cast, override
+from typing import override
 
 import pytest
+from sqlalchemy.orm import Session, sessionmaker
 
 from extensions.logstore.aliyun_logstore import AliyunLogStore
+from extensions.logstore.repositories import logstore_api_workflow_run_repository
 from extensions.logstore.repositories.logstore_api_workflow_run_repository import (
     LogstoreAPIWorkflowRunRepository,
     _dict_to_workflow_run,
@@ -73,11 +75,27 @@ class _FakeLogStore:
         return self.rows
 
 
-def _repository(rows: list[dict[str, object]]) -> tuple[LogstoreAPIWorkflowRunRepository, _FakeLogStore]:
-    repository = LogstoreAPIWorkflowRunRepository.__new__(LogstoreAPIWorkflowRunRepository)
-    client = _FakeLogStore(rows)
-    repository.logstore_client = cast(AliyunLogStore, client)
-    return repository, client
+class _LogStoreClass:
+    """Stand in for the AliyunLogStore class so the repository constructor receives the fake client."""
+
+    workflow_execution_logstore = AliyunLogStore.workflow_execution_logstore
+
+    def __init__(self, client: _FakeLogStore) -> None:
+        self.client = client
+
+    def __call__(self) -> _FakeLogStore:
+        return self.client
+
+
+def _construct_repository(
+    monkeypatch: pytest.MonkeyPatch, session_factory: sessionmaker[Session], client: _FakeLogStore
+) -> LogstoreAPIWorkflowRunRepository:
+    """Build the repository through its initializer, wired to the fake LogStore client."""
+    monkeypatch.setattr(logstore_api_workflow_run_repository, "AliyunLogStore", _LogStoreClass(client))
+    # LogStore implements only the configured subset of the workflow run history protocol.
+    repository = LogstoreAPIWorkflowRunRepository(session_factory)  # pyrefly: ignore[bad-instantiation]
+    assert repository.logstore_client is client
+    return repository
 
 
 _APPS = {"app-1": "tenant-1", "app-'2": "tenant-1"}
@@ -98,8 +116,9 @@ class _RoutingLogStore(_FakeLogStore):
         return self.last if "MAX(started_at)" in sql else self.counts
 
 
-def test_stats_by_app_ids_dedupes_versions_and_keeps_each_apps_tenant() -> None:
-    repository = LogstoreAPIWorkflowRunRepository.__new__(LogstoreAPIWorkflowRunRepository)
+def test_stats_by_app_ids_dedupes_versions_and_keeps_each_apps_tenant(
+    monkeypatch: pytest.MonkeyPatch, sqlite_session_factory: sessionmaker[Session]
+) -> None:
     client = _RoutingLogStore(
         counts=[
             {"tenant_id": "tenant-1", "app_id": "app-1", "status": "succeeded", "count": "3"},
@@ -113,7 +132,7 @@ def test_stats_by_app_ids_dedupes_versions_and_keeps_each_apps_tenant() -> None:
             {"tenant_id": "tenant-2", "app_id": "app-'2", "last_started_at": "2026-10-14T13:00:00"},
         ],
     )
-    repository.logstore_client = cast(AliyunLogStore, client)
+    repository = _construct_repository(monkeypatch, sqlite_session_factory, client)
     since = datetime.datetime(2026, 10, 14, 12)
 
     stats = repository.get_stats_by_app_ids(_APPS, _SOURCES, since)
@@ -134,8 +153,11 @@ def test_stats_by_app_ids_dedupes_versions_and_keeps_each_apps_tenant() -> None:
     assert "app_id IN ('app-1', 'app-''2')" in last_sql
 
 
-def test_stats_by_app_ids_skips_the_queries_without_apps() -> None:
-    repository, client = _repository([])
+def test_stats_by_app_ids_skips_the_queries_without_apps(
+    monkeypatch: pytest.MonkeyPatch, sqlite_session_factory: sessionmaker[Session]
+) -> None:
+    client = _FakeLogStore([])
+    repository = _construct_repository(monkeypatch, sqlite_session_factory, client)
 
     assert repository.get_stats_by_app_ids({}, _SOURCES, datetime.datetime(2026, 10, 14)) == {}
     assert client.sql == []
