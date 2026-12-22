@@ -61,6 +61,32 @@ function FilterableMenu({ items = ['Rename workspace', 'Manage billing'] }: { it
   )
 }
 
+function GroupedFilterableMenu({ groups }: { groups: { label: string; items: string[] }[] }) {
+  return (
+    <MenuFilterProvider>
+      <Menu open>
+        <MenuTrigger>Workspace actions</MenuTrigger>
+        <MenuContent>
+          <MenuInputGroup>
+            <MenuInput aria-label="Filter actions" />
+          </MenuInputGroup>
+          <MenuEmpty>No actions match</MenuEmpty>
+          <MenuList>
+            {groups.map((group) => (
+              <MenuGroup key={group.label}>
+                <MenuGroupLabel>{group.label}</MenuGroupLabel>
+                {group.items.map((item) => (
+                  <MenuItem key={item}>{item}</MenuItem>
+                ))}
+              </MenuGroup>
+            ))}
+          </MenuList>
+        </MenuContent>
+      </Menu>
+    </MenuFilterProvider>
+  )
+}
+
 describe('menu wrapper', () => {
   describe('filtering', () => {
     it('should size the filter input group like a medium Input', async () => {
@@ -107,6 +133,40 @@ describe('menu wrapper', () => {
 
       input.element().setAttribute('data-highlighted', '')
       await expect.poll(hasOutline).toBe(true)
+    })
+
+    it('should drop the list padding once filtering leaves no item', async () => {
+      const screen = await renderWithSafeViewport(<FilterableMenu />)
+      const list = screen.getByRole('menu').element()
+
+      expect(getComputedStyle(list).paddingTop).toBe('4px')
+      await userEvent.fill(screen.getByRole('searchbox', { name: 'Filter actions' }), 'zzz')
+      await expect.element(screen.getByText('No actions match')).toBeVisible()
+      expect(getComputedStyle(list).paddingTop).toBe('0px')
+      expect(getComputedStyle(list).paddingBottom).toBe('0px')
+    })
+
+    it('should drop the list padding once filtering hides every group', async () => {
+      const screen = await renderWithSafeViewport(
+        <GroupedFilterableMenu groups={[{ label: 'Workspace', items: ['Rename', 'Billing'] }]} />,
+      )
+      const list = screen.getByRole('menu').element()
+
+      expect(getComputedStyle(list).paddingTop).toBe('4px')
+      await userEvent.fill(screen.getByRole('searchbox', { name: 'Filter actions' }), 'zzz')
+      await expect.element(screen.getByText('No actions match')).toBeVisible()
+      expect(list.querySelector('[role=group][hidden]')).not.toBeNull()
+      expect(getComputedStyle(list).paddingTop).toBe('0px')
+    })
+
+    it('should drop the list padding while its only group has no items', async () => {
+      const screen = await renderWithSafeViewport(
+        <GroupedFilterableMenu groups={[{ label: 'Metrics', items: [] }]} />,
+      )
+      const list = screen.getByRole('menu').element()
+
+      expect(list.querySelector('[role=group]:not([hidden])')).not.toBeNull()
+      expect(getComputedStyle(list).paddingTop).toBe('0px')
     })
 
     it('should keep the input in view when the available height is smaller than the list', async () => {
@@ -197,7 +257,7 @@ describe('menu wrapper', () => {
                   <MenuList>
                     {actionGroups.map((group, index) => (
                       <MenuGroup key={group.label}>
-                        {index > 0 && <MenuSeparator />}
+                        {index > 0 && <MenuSeparator data-testid="group-separator" />}
                         <MenuGroupLabel>{group.label}</MenuGroupLabel>
                         {group.actions.map((action) => (
                           <MenuItem
@@ -274,6 +334,8 @@ describe('menu wrapper', () => {
       await expect
         .element(screen.getByRole('menuitem', { name: 'Manage billing' }))
         .toBeInTheDocument()
+      const groupSeparator = screen.getByTestId('group-separator')
+      await expect.element(groupSeparator).toBeVisible()
 
       await userEvent.type(input, 'billing')
       await expect
@@ -297,9 +359,7 @@ describe('menu wrapper', () => {
         .element(screen.getByRole('menuitem', { name: 'Archive workspace' }))
         .toBeInTheDocument()
       await expect.element(screen.getByText('Workspace')).not.toBeVisible()
-      for (const separator of document.body.querySelectorAll<HTMLElement>('[role="separator"]')) {
-        await expect.element(separator).not.toBeVisible()
-      }
+      await expect.element(groupSeparator).not.toBeVisible()
 
       // Unfiltered submenu opens from parent query and closes back into it.
       await userEvent.clear(input)

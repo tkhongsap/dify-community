@@ -14,9 +14,9 @@ vi.mock('../../readme-panel/entrance', () => ({ ReadmeEntrance: () => null }))
 
 const detail = createPluginDetail()
 
-const createEndpoint = (): EndpointListItemResponse => ({
-  id: 'ep-1',
-  name: 'Endpoint 1',
+const createEndpoint = (index = 1): EndpointListItemResponse => ({
+  id: `ep-${index}`,
+  name: `Endpoint ${index}`,
   url: 'https://api.example.com',
   enabled: true,
   created_at: '2024-01-01',
@@ -54,7 +54,12 @@ beforeEach(() => {
     async (url: string, _init: RequestInit, options: { request: Request }) => {
       const method = options.request.method
       const path = new URL(url).pathname.replace(/^.*\/workspaces/, '/workspaces')
-      if (method === 'GET') return Response.json({ endpoints })
+      if (method === 'GET') {
+        const query = new URL(url).searchParams
+        const page = Number(query.get('page'))
+        const pageSize = Number(query.get('page_size'))
+        return Response.json({ endpoints: endpoints.slice((page - 1) * pageSize, page * pageSize) })
+      }
       const body: unknown = options.request.body ? await options.request.json() : undefined
       mutations.push({ path, method, body })
       await mutationGate
@@ -87,6 +92,71 @@ describe('Endpoint management', () => {
     expect(requestedURL.searchParams.get('plugin_id')).toBe('test-plugin')
     expect(requestedURL.searchParams.get('page')).toBe('1')
     expect(requestedURL.searchParams.get('page_size')).toBe('100')
+  })
+
+  it('loads endpoints past the first page on request', async () => {
+    const user = userEvent.setup()
+    endpoints = Array.from({ length: 150 }, (_, index) => createEndpoint(index + 1))
+    renderEndpoints()
+    expect(await screen.findByText('Endpoint 100')).toBeInTheDocument()
+    expect(screen.queryByText('Endpoint 101')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }))
+
+    expect(await screen.findByText('Endpoint 150')).toBeInTheDocument()
+    expect(screen.getAllByRole('switch')).toHaveLength(150)
+    expect(
+      screen.queryByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }),
+    ).not.toBeInTheDocument()
+    const requestedPages = request.mock.calls.map(([url]) => new URL(url).searchParams.get('page'))
+    expect(requestedPages).toEqual(['1', '2'])
+  })
+
+  it('hides load more once a full page is followed by an empty one', async () => {
+    const user = userEvent.setup()
+    endpoints = Array.from({ length: 100 }, (_, index) => createEndpoint(index + 1))
+    renderEndpoints()
+    await user.click(
+      await screen.findByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }),
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }),
+      ).not.toBeInTheDocument(),
+    )
+    expect(screen.getAllByRole('switch')).toHaveLength(100)
+  })
+
+  it('shows no load more control when every endpoint fits on the first page', async () => {
+    renderEndpoints()
+    expect(await screen.findByText('Endpoint 1')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('refreshes every loaded page after a write', async () => {
+    const user = userEvent.setup()
+    endpoints = Array.from({ length: 101 }, (_, index) => createEndpoint(index + 1))
+    renderEndpoints()
+    await user.click(
+      await screen.findByRole('button', { name: 'plugin.detailPanel.endpointsLoadMore' }),
+    )
+    const lastSwitch = await screen.findByRole('switch', { name: 'Endpoint 101' })
+    expect(lastSwitch).toHaveAttribute('aria-checked', 'true')
+
+    await user.click(lastSwitch)
+    await user.click(screen.getByRole('button', { name: 'common.operation.confirm' }))
+
+    await waitFor(() =>
+      expect(screen.getByRole('switch', { name: 'Endpoint 101' })).toHaveAttribute(
+        'aria-checked',
+        'false',
+      ),
+    )
+    expect(mutations.map(({ path, body }) => ({ path, body }))).toEqual([
+      { path: '/workspaces/current/endpoints/disable', body: { endpoint_id: 'ep-101' } },
+    ])
   })
 
   it('creates through the canonical route and refreshes the list', async () => {
