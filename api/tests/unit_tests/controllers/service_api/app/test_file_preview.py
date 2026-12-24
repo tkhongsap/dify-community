@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from flask import Response
+from flask import Response, current_app
 
 from controllers.service_api.app.error import FileAccessDeniedError, FileNotFoundError
 from controllers.service_api.app.file_preview import FilePreviewApi, FilePreviewQuery
@@ -24,9 +24,10 @@ def _preview(
     name: str = "test_file.jpg",
     extension: str = "jpg",
     size: int = 1024,
+    chunks: tuple[bytes, ...] = (b"file content",),
 ) -> MessageFilePreview:
     return MessageFilePreview(
-        content=iter([b"file content"]),
+        content=iter(chunks),
         file=MessageFilePreviewRecord(
             key="storage/key/test_file.jpg",
             name=name,
@@ -47,14 +48,16 @@ def _get(
     args: FilePreviewQuery,
     app_model: App,
     file_id: UUID,
+    headers: dict[str, str] | None = None,
 ) -> Response:
-    return unwrap(api.get)(
-        api,
-        args=args,
-        app_model=app_model,
-        end_user=EndUser(id=str(uuid4()), app_id=app_model.id, tenant_id=app_model.tenant_id),
-        file_id=file_id,
-    )
+    with current_app.test_request_context(headers=headers):
+        return unwrap(api.get)(
+            api,
+            args=args,
+            app_model=app_model,
+            end_user=EndUser(id=str(uuid4()), app_id=app_model.id, tenant_id=app_model.tenant_id),
+            file_id=file_id,
+        )
 
 
 class TestFilePreviewApi:
@@ -117,6 +120,44 @@ class TestFilePreviewApi:
         )
         assert response.response is preview.content
         assert response.mimetype == "image/jpeg"
+
+    @patch("controllers.service_api.app.file_preview.application_services")
+    def test_get_serves_a_requested_range_of_a_video(self, mock_application_services: Mock) -> None:
+        preview = _preview(
+            mime_type="video/mp4", name="clip.mp4", extension="mp4", size=10, chunks=(b"01234", b"56789")
+        )
+        mock_application_services.return_value.message_file_previews.get_preview.return_value = preview
+
+        response = _get(
+            api=FilePreviewApi(),
+            args=FilePreviewQuery(),
+            app_model=_app(),
+            file_id=uuid4(),
+            headers={"Range": "bytes=4-"},
+        )
+
+        assert response.status_code == 206
+        assert b"".join(response.iter_encoded()) == b"456789"
+        assert response.headers["Content-Range"] == "bytes 4-9/10"
+        assert response.headers["Content-Length"] == "6"
+        assert response.headers["Cache-Control"] == "public, max-age=3600"
+
+    @patch("controllers.service_api.app.file_preview.application_services")
+    def test_get_sends_the_whole_video_when_if_range_is_present(self, mock_application_services: Mock) -> None:
+        preview = _preview(mime_type="video/mp4", name="clip.mp4", extension="mp4", size=10, chunks=(b"0123456789",))
+        mock_application_services.return_value.message_file_previews.get_preview.return_value = preview
+
+        response = _get(
+            api=FilePreviewApi(),
+            args=FilePreviewQuery(),
+            app_model=_app(),
+            file_id=uuid4(),
+            headers={"Range": "bytes=4-", "If-Range": '"stale"'},
+        )
+
+        assert response.status_code == 200
+        assert response.response is preview.content
+        assert "Content-Range" not in response.headers
 
     @pytest.mark.parametrize(
         ("service_error", "http_error"),

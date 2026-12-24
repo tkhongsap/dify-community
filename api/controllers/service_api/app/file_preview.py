@@ -1,10 +1,11 @@
 from urllib.parse import quote
 from uuid import UUID
 
-from flask import Response
+from flask import Response, request
 from flask_restx import Resource
 from pydantic import BaseModel, Field
 
+from controllers.common.byte_range import apply_byte_range, select_byte_range
 from controllers.common.fields import BinaryFileResponse
 from controllers.common.file_response import harden_active_content_response
 from controllers.common.schema import (
@@ -100,9 +101,11 @@ class FilePreviewApi(Resource):
     @service_api_ns.doc(
         responses={
             200: "File retrieved successfully",
+            206: "Requested byte range of an audio or video file",
             401: "Unauthorized - invalid API token",
             403: "Forbidden - file access denied",
             404: "File not found",
+            416: "Requested byte range starts past the end of the file",
         }
     )
     @service_api_ns.response(200, "File retrieved successfully")
@@ -126,15 +129,29 @@ class FilePreviewApi(Resource):
         except MessageFilePreviewAccessDeniedError as error:
             raise FileAccessDeniedError() from error
 
-        return self._build_file_response(preview=preview, as_attachment=args.as_attachment)
+        return self._build_file_response(
+            preview=preview,
+            as_attachment=args.as_attachment,
+            range_header=request.headers.get("Range"),
+            if_range=request.headers.get("If-Range"),
+        )
 
-    def _build_file_response(self, *, preview: MessageFilePreview, as_attachment: bool = False) -> Response:
+    def _build_file_response(
+        self,
+        *,
+        preview: MessageFilePreview,
+        as_attachment: bool = False,
+        range_header: str | None = None,
+        if_range: str | None = None,
+    ) -> Response:
         """
         Build Flask Response object with appropriate headers for file streaming
 
         Args:
             preview: App-scoped file metadata and content stream
             as_attachment: Whether to set Content-Disposition as attachment
+            range_header: The request's ``Range`` header, or None when absent
+            if_range: The request's ``If-Range`` header, or None when absent
 
         Returns:
             Flask Response object with the original stream. SVG previews are
@@ -152,9 +169,14 @@ class FilePreviewApi(Resource):
         if file.size > 0:
             response.headers["Content-Length"] = str(file.size)
 
-        # Add Accept-Ranges header for audio/video files to support seeking
+        # Audio/video advertise byte ranges and honor a single Range request so players can seek
         if file.mime_type in _RANGE_MEDIA_TYPES:
             response.headers["Accept-Ranges"] = "bytes"
+            byte_range = select_byte_range(
+                preview.content, size=file.size, range_header=range_header, if_range=if_range
+            )
+            if byte_range is not None:
+                apply_byte_range(response, byte_range)
 
         # Set Content-Disposition for downloads
         if as_attachment and file.name:

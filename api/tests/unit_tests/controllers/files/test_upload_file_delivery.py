@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from inspect import unwrap
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -21,7 +22,7 @@ def _delivery(
     size: int = 10,
     name: str = "test.txt",
     extension: str = "txt",
-    content: bytes | None = None,
+    content: bytes | Iterator[bytes] | None = None,
 ) -> UploadFileDelivery:
     return UploadFileDelivery(
         content=content if content is not None else iter([b"data"]),
@@ -170,6 +171,52 @@ class TestFilePreviewApi:
             response = module.FilePreviewApi().get(_FILE_ID)
 
         assert response.headers["Accept-Ranges"] == "bytes"
+
+    @patch.object(module, "application_services")
+    def test_audio_preview_serves_a_requested_range(self, mock_application_services: Mock, app: Flask) -> None:
+        mock_application_services.return_value.upload_file_delivery.get_signed_file_preview.return_value = _delivery(
+            mime_type="audio/mpeg",
+            extension="mp3",
+            size=10,
+            content=iter([b"0123", b"4567", b"89"]),
+        )
+
+        with app.test_request_context(_SIGNED_QUERY, headers={"Range": "bytes=3-6"}):
+            response = module.FilePreviewApi().get(_FILE_ID)
+
+        assert response.status_code == 206
+        assert b"".join(response.iter_encoded()) == b"3456"
+        assert response.headers["Content-Range"] == "bytes 3-6/10"
+        assert response.headers["Content-Length"] == "4"
+        assert response.headers["Accept-Ranges"] == "bytes"
+
+    @patch.object(module, "application_services")
+    def test_video_preview_rejects_a_range_past_the_end(self, mock_application_services: Mock, app: Flask) -> None:
+        mock_application_services.return_value.upload_file_delivery.get_signed_file_preview.return_value = _delivery(
+            mime_type="video/mp4",
+            extension="mp4",
+            size=10,
+            content=iter([b"0123456789"]),
+        )
+
+        with app.test_request_context(_SIGNED_QUERY, headers={"Range": "bytes=10-"}):
+            response = module.FilePreviewApi().get(_FILE_ID)
+
+        assert response.status_code == 416
+        assert response.get_data() == b""
+        assert response.headers["Content-Range"] == "bytes */10"
+
+    @patch.object(module, "application_services")
+    def test_non_media_preview_ignores_range(self, mock_application_services: Mock, app: Flask) -> None:
+        delivery = _delivery(mime_type="application/pdf", extension="pdf", size=10, content=iter([b"0123456789"]))
+        mock_application_services.return_value.upload_file_delivery.get_signed_file_preview.return_value = delivery
+
+        with app.test_request_context(_SIGNED_QUERY, headers={"Range": "bytes=3-6"}):
+            response = module.FilePreviewApi().get(_FILE_ID)
+
+        assert response.status_code == 200
+        assert "Content-Range" not in response.headers
+        assert response.response is delivery.content
 
     @patch.object(module, "application_services")
     def test_zero_size_omits_content_length(self, mock_application_services: Mock, app: Flask) -> None:

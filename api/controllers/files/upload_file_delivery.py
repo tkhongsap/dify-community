@@ -1,11 +1,12 @@
 from urllib.parse import quote
 from uuid import UUID
 
-from flask import Response
+from flask import Response, request
 from flask_restx import Resource
 from pydantic import BaseModel, Field
 from werkzeug.exceptions import NotFound
 
+from controllers.common.byte_range import apply_byte_range, select_byte_range
 from controllers.common.errors import UnsupportedFileTypeError
 from controllers.common.file_response import harden_active_content_response
 from controllers.common.schema import query_params_from_model, register_schema_models
@@ -108,7 +109,9 @@ class FilePreviewApi(Resource):
     @files_ns.doc(
         responses={
             200: "File stream returned successfully",
+            206: "Requested byte range of an audio or video file",
             404: "File not found or signature is invalid",
+            416: "Requested byte range starts past the end of the file",
             422: "Missing or invalid query parameters",
         }
     )
@@ -124,17 +127,39 @@ class FilePreviewApi(Resource):
         except UploadFileDeliveryNotFoundError as error:
             raise NotFound(str(error) or None) from error
 
-        return self._build_response(delivery=delivery, as_attachment=args.as_attachment)
+        return self._build_response(
+            delivery=delivery,
+            as_attachment=args.as_attachment,
+            range_header=request.headers.get("Range"),
+            if_range=request.headers.get("If-Range"),
+        )
 
     @staticmethod
-    def _build_response(*, delivery: UploadFileDelivery, as_attachment: bool) -> Response:
-        """Stream a verified delivery without consuming it, forcing HTML/XML to sandboxed downloads."""
+    def _build_response(
+        *,
+        delivery: UploadFileDelivery,
+        as_attachment: bool,
+        range_header: str | None = None,
+        if_range: str | None = None,
+    ) -> Response:
+        """Stream a verified delivery without consuming it, forcing HTML/XML to sandboxed downloads.
+
+        Audio and video advertise ``Accept-Ranges: bytes`` and honor a single
+        ``Range`` request with 206 or 416, as ``select_byte_range`` decides.
+        Other types, and requests without a usable range (``range_header`` is
+        None), get the whole file with 200.
+        """
         file = delivery.file
         response = Response(delivery.content, mimetype=file.mime_type, direct_passthrough=True, headers={})
-        if file.mime_type in _RANGE_MEDIA_TYPES:
-            response.headers["Accept-Ranges"] = "bytes"
         if file.size > 0:
             response.headers["Content-Length"] = str(file.size)
+        if file.mime_type in _RANGE_MEDIA_TYPES:
+            response.headers["Accept-Ranges"] = "bytes"
+            byte_range = select_byte_range(
+                delivery.content, size=file.size, range_header=range_header, if_range=if_range
+            )
+            if byte_range is not None:
+                apply_byte_range(response, byte_range)
         if as_attachment:
             encoded_filename = quote(file.name)
             response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{encoded_filename}"
